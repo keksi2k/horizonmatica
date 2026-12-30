@@ -9,6 +9,3 @@ publish = false
 # The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command.
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 horizonmatica-core = { path = "src/core" }
-
-[package.metadata.horizon]
-sdk = "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6"
