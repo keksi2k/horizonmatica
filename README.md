@@ -74,7 +74,7 @@ load only `.hmod` packages, so the older `.hnmod` releases (up to 0.3.3) no long
 **Version:** most of the mod goes through the mod API, but the overlay (the game's renderer and full block models),
 the printer and easy place (clicking a chosen face, the game's placement prediction) and the data fixer need game
 internals (the `[[native.mixin]]` rows of `hmod/horizon-mod.toml`). So it is pinned to one Horizon build:
-`horizon` in `[native]`, currently **Nightly 2026-12-25 (`0342a42`)**, which is Minecraft 26.4.1. For another Nightly, run
+`horizon` in `[native]`, currently **Nightly 2026-12-29 (`fbf1ec3`)**, which is Minecraft 26.4.1. For another Nightly, run
 `cargo horizon-mod update --horizon <commit>` in `hmod/` and build again. That needs a `cargo-horizon-mod` built from
 about the same Horizon commit: an older one can't read this SDK. Leave `HORIZON_SDK_BASE` unset, the tool finds the
 SDKs itself. For another Minecraft version, also set `DATA_VERSION` in `hmod/src/lib.rs`.

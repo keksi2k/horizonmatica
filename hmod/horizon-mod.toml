@@ -11,10 +11,10 @@ side = "client"
 capabilities = ["registries"]
 
 # The mod uses the game's own renderer and block placement where the API has no counterpart
-# ([[native.mixin]] rows), so it is pinned to one Horizon build: Nightly 2026-12-25 (0342a42).
+# ([[native.mixin]] rows), so it is pinned to one Horizon build: Nightly 2026-12-29 (fbf1ec3).
 [native]
 game = "26.4.1"
-horizon = "0342a42bd8279d6d5ba4b06ef6f3271b797f5667"
+horizon = "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6"
 mixins = "4b21053b491513f3991272cca1898e39889de06c"
 
 # ---------------------------------------------------------------- the overlay
