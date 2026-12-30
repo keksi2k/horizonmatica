@@ -21,14 +21,15 @@ mixins = "4b21053b491513f3991272cca1898e39889de06c"
 # The mod API can't draw this much geometry each frame or give the game's full block models, so
 # the overlay goes through the native route (see src/overlay.rs).
 
-# The game side: block models and world sections for the overlay -> crate::game::horizonmatica_game
+# The game side: block models and world sections for the overlay, and for the printer and easy place
+# (src/hands.rs) the game's placement and a click on a chosen face -> crate::game::horizonmatica_game
 [[native.module]]
 id = "game"
 file = "crates/horizon-client/src/game.rs"
 name = "horizonmatica_game"
 source = "src/native/game_support.rs"
 
-# Once a client tick: the overlay is built with the game side's help.
+# Once a client tick, before the game acts on its clicks: the overlay and the hands get the game side's help.
 [[native.mixin]]
 id = "tick_pre"
 target = "horizon_client::game::native_hooks::client_tick_pre::Game<'_>::native_client_tick_pre"
@@ -51,18 +52,3 @@ target = "horizon_mod_render::render::render_needs"
 kind = "HEAD"
 helper = "src/native/render_needs.rs"
 bindings = [{ name = "needs", ty = "&mut RenderNeeds", value = "&mut *needs" }]
-
-# ---------------------------------------------------------------- the hands
-# The printer and easy place click with a look of their own on a chosen face and ask the game's
-# placement what a click would place (see src/hands.rs); the mouse buttons go through here first.
-[[native.mixin]]
-id = "mouse"
-target = "horizon_client::game::play_input::Game<'_>::play_mouse"
-kind = "HEAD"
-cancellable = true
-helper = "src/native/mouse.rs"
-bindings = [
-  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
-  { name = "button", ty = "winit::event::MouseButton", value = "button" },
-  { name = "pressed", ty = "bool", value = "pressed" },
-]

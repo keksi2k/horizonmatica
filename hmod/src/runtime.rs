@@ -538,28 +538,23 @@ struct ReadFile {
     file: String,
     schematic: Schematic,
     format: Format,
-    /// The data version it was saved with, and how many block states were brought up to date.
-    from_version: i64,
-    upgraded: usize,
     histograms: Vec<Vec<u64>>,
 }
 
-fn read_file(dir: &std::path::Path, query: &str) -> Result<ReadFile, String> {
+fn read_file(dir: &std::path::Path, query: &str, legacy: &horizonmatica_core::formats::Legacy<'_>) -> Result<ReadFile, String> {
     let file = horizonmatica_core::find_schematic(dir, query)?;
     let out_of_memory = || tr!("err.out_of_memory", &file);
     let bytes = std::fs::read(dir.join(&file)).map_err(|e| match e.kind() {
         std::io::ErrorKind::OutOfMemory => out_of_memory(),
         _ => format!("{file}: {e}"),
     })?;
-    let (mut schematic, format) = horizonmatica_core::formats::load(&bytes).map_err(|e| match e.as_str() {
+    let (schematic, format) = horizonmatica_core::formats::load(&bytes, legacy).map_err(|e| match e.as_str() {
         horizonmatica_core::nbt::OUT_OF_MEMORY => out_of_memory(),
         _ => format!("{file}: {e}"),
     })?;
     drop(bytes);
-    let from_version = schematic.data_version;
-    let upgraded = crate::fix::upgrade(&mut schematic);
     let histograms = schematic.regions.iter().map(|r| r.histogram()).collect();
-    Ok(ReadFile { file, schematic, format, from_version, upgraded, histograms })
+    Ok(ReadFile { file, schematic, format, histograms })
 }
 
 /// What becomes of files once they are read.
@@ -572,6 +567,13 @@ enum Then {
     Restore { flags: Vec<(bool, bool)>, selected: usize },
 }
 
+/// What the thread reading files tells the game's.
+enum Report {
+    /// It needs the states of these 1.12 block ids: only the game's thread can ask the game.
+    Legacy(Vec<u32>, std::sync::mpsc::Sender<Vec<Option<BlockState>>>),
+    Done(Vec<Result<ReadFile, String>>),
+}
+
 /// Files a thread of their own is reading (`start_load`); `load_step` places them.
 struct LoadJob {
     files: Vec<(String, At)>,
@@ -580,7 +582,7 @@ struct LoadJob {
     world: Option<String>,
     started: std::time::Instant,
     bytes: u64,
-    done: std::sync::mpsc::Receiver<Vec<Result<ReadFile, String>>>,
+    reports: std::sync::mpsc::Receiver<Report>,
 }
 
 impl LoadJob {
@@ -643,21 +645,33 @@ fn start_load(w: &World<'_>, files: Vec<(String, At)>, then: Then) -> Result<Vec
     {
         return Ok(vec![warning]);
     }
-    let (tx, done) = std::sync::mpsc::channel();
+    let (tx, reports) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("horizonmatica-load".into())
         .spawn(move || {
-            let _ = tx.send(queries.iter().map(|q| read_file(&dir, q)).collect());
+            let states = |ids: &[u32]| {
+                let (back, answer) = std::sync::mpsc::channel();
+                tx.send(Report::Legacy(ids.to_vec(), back)).ok()?;
+                answer.recv().ok()
+            };
+            let legacy = horizonmatica_core::formats::Legacy { version: i64::from(crate::DATA_VERSION), states: &states };
+            let read = queries.iter().map(|q| read_file(&dir, q, &legacy)).collect();
+            let _ = tx.send(Report::Done(read));
         })
         .map_err(|e| tr!("err.start_reading", e))?;
-    let job = LoadJob { files, then, world: store::world_key(w), started: std::time::Instant::now(), bytes, done };
-    match job.done.recv_timeout(LOAD_WAIT) {
-        Ok(read) => finish_load(w, job, read),
-        Err(RecvTimeoutError::Disconnected) => Err(tr!("err.reading_failed", job.label())),
-        Err(RecvTimeoutError::Timeout) => {
-            let line = tr!("chat.loading_background", job.label(), human_size(job.bytes));
-            with(|s| s.loads.push(job));
-            Ok(vec![line])
+    let job = LoadJob { files, then, world: store::world_key(w), started: std::time::Instant::now(), bytes, reports };
+    loop {
+        match job.reports.recv_timeout(LOAD_WAIT.saturating_sub(job.started.elapsed())) {
+            Ok(Report::Legacy(ids, back)) => {
+                let _ = back.send(crate::fix::legacy(w, &ids));
+            }
+            Ok(Report::Done(read)) => return finish_load(w, job, read),
+            Err(RecvTimeoutError::Disconnected) => return Err(tr!("err.reading_failed", job.label())),
+            Err(RecvTimeoutError::Timeout) => {
+                let line = tr!("chat.loading_background", job.label(), human_size(job.bytes));
+                with(|s| s.loads.push(job));
+                return Ok(vec![line]);
+            }
         }
     }
 }
@@ -668,13 +682,19 @@ fn load_step(w: &World<'_>) {
     let jobs = with(|s| std::mem::take(&mut s.loads));
     let mut left = Vec::new();
     for job in jobs {
-        let lines = match job.done.try_recv() {
+        let lines = match job.reports.try_recv() {
             Err(TryRecvError::Empty) => {
                 left.push(job);
                 continue;
             }
+            // Dropping the job ends its thread too, should it wait for an answer.
             Ok(_) if job.world != store::world_key(w) => continue,
-            Ok(read) => finish_load(w, job, read),
+            Ok(Report::Legacy(ids, back)) => {
+                let _ = back.send(crate::fix::legacy(w, &ids));
+                left.push(job);
+                continue;
+            }
+            Ok(Report::Done(read)) => finish_load(w, job, read),
             Err(TryRecvError::Disconnected) => Err(tr!("err.reading_failed", job.label())),
         };
         let lines = lines.unwrap_or_else(|e| vec![tr!("error", e)]);
@@ -793,7 +813,9 @@ fn loaded_line(slot: &Slot, reloaded: bool) -> String {
 /// Places a file that was read: a new slot, not yet added, and what `loaded_line` is followed by
 /// (its format, updated states, unknown blocks).
 fn place(w: &World<'_>, read: ReadFile, at: At) -> Result<(Slot, String), String> {
-    let ReadFile { file, schematic, format, from_version, upgraded, histograms } = read;
+    let ReadFile { file, mut schematic, format, histograms } = read;
+    let from_version = schematic.data_version;
+    let upgraded = crate::fix::upgrade(w, &mut schematic);
     let (origin, rotation, mirror) = at;
     let placement = Placement::placed(file, schematic, origin, rotation, mirror).map_err(|_| outside_world())?;
     let (slot, unknown) = with(|s| {
@@ -1576,12 +1598,6 @@ fn move_step(modifiers: u32) -> i32 {
     if modifiers & SHIFT != 0 { 5 } else { 1 }
 }
 
-/// Minecraft's view vector for a yaw and pitch in degrees.
-pub fn view_vector(yaw: f32, pitch: f32) -> [f64; 3] {
-    let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
-    [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()]
-}
-
 /// The unit axis closest to `dir`.
 fn dominant(dir: [f64; 3]) -> [i32; 3] {
     let i = (0..3).max_by(|&a, &b| dir[a].abs().total_cmp(&dir[b].abs())).unwrap_or(0);
@@ -1612,7 +1628,7 @@ pub fn raw_key(w: &World<'_>, key: &str, modifiers: u32) {
     }
     let k = move_step(modifiers);
     let Some((yaw, _)) = w.look() else { return };
-    let view = view_vector(yaw, 0.0);
+    let view = crate::world::view_vector(yaw, 0.0);
     let fwd = dominant([view[0], 0.0, view[2]]);
     let right = [-fwd[2], 0, fwd[0]];
     let d = match key {
@@ -1653,7 +1669,7 @@ pub fn wheel(w: &World<'_>, steps: f32, modifiers: u32) -> bool {
         return true;
     }
     let Some((yaw, pitch)) = w.look() else { return true };
-    let axis = dominant(view_vector(yaw, pitch));
+    let axis = dominant(crate::world::view_vector(yaw, pitch));
     let k = n.saturating_mul(move_step(modifiers));
     if !shift(axis.map(|v| v.saturating_mul(k))) {
         say(&tr!("chat.placement_locked"));
@@ -1869,7 +1885,7 @@ fn placement_wheel(w: &World<'_>, steps: f32, modifiers: u32) -> bool {
         return true;
     }
     let Some((yaw, pitch)) = w.look() else { return true };
-    let axis = dominant(view_vector(yaw, pitch));
+    let axis = dominant(crate::world::view_vector(yaw, pitch));
     let k = n.saturating_mul(move_step(modifiers));
     if shift(axis.map(|v| v.saturating_mul(k))) {
         save_placements(w);
@@ -1898,7 +1914,7 @@ fn tool_wheel(w: &World<'_>, steps: f32, modifiers: u32) -> bool {
         return true;
     }
     let Some((yaw, pitch)) = w.look() else { return true };
-    let axis = dominant(view_vector(yaw, pitch));
+    let axis = dominant(crate::world::view_vector(yaw, pitch));
     let k = n.saturating_mul(move_step(modifiers));
     with(|s| {
         if ctrl {

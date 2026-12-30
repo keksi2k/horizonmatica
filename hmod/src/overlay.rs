@@ -20,7 +20,7 @@ use crate::runtime::{self, Grab, Resolved};
 use crate::settings::Mode;
 use crate::world::{StateId, World};
 use horizonmatica_core::verify::Status;
-use mod_api::ClientHost;
+use mod_api::{ClientHost, HostBlockStates};
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,8 +64,6 @@ pub trait GameOps {
     fn block_model(&self, state: StateId, at: [f32; 3], light: u32, out: &mut Vec<Vertex>);
     /// The block entity model of `state` (chests, banners, heads...), moved by `at`.
     fn special_model(&self, state: StateId, at: [f32; 3], out: &mut Vec<Vertex>);
-    /// Whether `state` is a full opaque cube (`solid_render`).
-    fn solid_cube(&self, state: StateId) -> bool;
 }
 
 // ---------------------------------------------------------------- the scene (shared with the render side)
@@ -415,11 +413,11 @@ fn rebuild(w: &World<'_>, ops: &dyn GameOps) {
 }
 
 /// Whether `state` is a full opaque cube, cached.
-fn solid_cube(ops: &dyn GameOps, state: StateId) -> bool {
+fn solid_cube(w: &World<'_>, state: StateId) -> bool {
     if let Some(c) = mesh(|m| m.cubes.get(&state).copied()) {
         return c;
     }
-    let c = ops.solid_cube(state);
+    let c = w.host.block_states().is_solid_render(state).unwrap_or(false);
     mesh(|m| m.cubes.insert(state, c));
     c
 }
@@ -453,7 +451,7 @@ fn build_section(w: &World<'_>, ops: &dyn GameOps, k: [i32; 3]) -> Vec<Vertex> {
         let class = |status: Status, res: &Resolved| -> u8 {
             match res.id {
                 Some(id) if mode == Mode::Ghost && status == Status::Missing => {
-                    if solid_cube(ops, id) {
+                    if solid_cube(w, id) {
                         CUBE
                     } else if res.fluid != 0 && !hide_fluids {
                         1 + res.fluid

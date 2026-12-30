@@ -15,7 +15,6 @@ use crate::nbt::{self, Tag};
 use crate::bitarray::BitArray;
 use crate::schematic::{BlockState, MAX_VOLUME, Metadata, Region, Schematic, read_state, vec3};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -39,22 +38,20 @@ impl Format {
 /// File endings the schematics folder is listed for.
 pub const EXTENSIONS: &[&str] = &[".litematic", ".schem", ".schematic", ".nbt"];
 
-/// The version the MCEdit table's states belong to: right at the flattening (1.13).
-pub const FLATTENED_DATA_VERSION: i64 = 1450;
 /// Sponge v1 has no DataVersion; it was written by WorldEdit for 1.13.
 const SPONGE_V1_DATA_VERSION: i64 = 1519;
 /// Structure files from before 1.9 had none either (their names are 1.12's).
 const OLD_STRUCTURE_DATA_VERSION: i64 = 1343;
 
 /// Reads any supported file, telling the format by its contents (not its name).
-pub fn load(bytes: &[u8]) -> Result<(Schematic, Format), String> {
+pub fn load(bytes: &[u8], legacy: &Legacy<'_>) -> Result<(Schematic, Format), String> {
     let root = nbt::read_file_bytes(bytes)?;
     let format = detect(&root).ok_or("not a schematic (unknown format)")?;
     let schematic = match format {
         Format::Litematic => Schematic::from_nbt(root)?,
         Format::Sponge(v) => sponge(sponge_root(&root), v)?,
         Format::Structure => structure(&root)?,
-        Format::McEdit => mcedit(&root)?,
+        Format::McEdit => mcedit(&root, legacy)?,
     };
     schematic.check_extent()?;
     Ok((schematic, format))
@@ -110,7 +107,12 @@ pub fn summary(bytes: &[u8]) -> Result<Summary, String> {
         }
     }
     drop(light);
-    let (s, format) = load(bytes)?;
+    // Only the number of blocks matters here, not which ones the old ids are.
+    let any = |ids: &[u32]| {
+        let state = |id: &u32| (id >> 4 != 0).then(|| BlockState::new("minecraft:stone", &[]));
+        Some(ids.iter().map(state).collect())
+    };
+    let (s, format) = load(bytes, &Legacy { version: 0, states: &any })?;
     let (lo, hi) = s.bounds();
     Ok(Summary {
         name: s.metadata.name.clone(),
@@ -322,15 +324,15 @@ fn structure(root: &Tag) -> Result<Schematic, String> {
 
 // ---------------------------------------------------------------- MCEdit
 
-/// The 1.13 state of a 1.12 `blockId << 4 | data`, or `None` for an unknown id. The table
-/// belongs to the game (vanilla's `BlockStateData`): the game side installs this lookup.
-pub type LegacyLookup = fn(id: u32) -> Option<BlockState>;
-
-static LEGACY: OnceLock<LegacyLookup> = OnceLock::new();
-
-/// From the game side, once: without it MCEdit files can't be read.
-pub fn install_legacy(lookup: LegacyLookup) {
-    let _ = LEGACY.set(lookup);
+/// The game's table of 1.12's numeric block ids, which MCEdit files need (vanilla's
+/// `BlockStateData`).
+pub struct Legacy<'a> {
+    /// The data version `states` answers in.
+    pub version: i64,
+    /// The states of these `blockId << 4 | data`, in order, `None` for an unknown id. `None` as a
+    /// whole when the game can't be asked any more.
+    #[allow(clippy::type_complexity)]
+    pub states: &'a dyn Fn(&[u32]) -> Option<Vec<Option<BlockState>>>,
 }
 
 const COLORS: [&str; 16] = [
@@ -389,7 +391,7 @@ fn clockwise(facing: &str) -> Option<[i32; 3]> {
     })
 }
 
-fn mcedit(root: &Tag) -> Result<Schematic, String> {
+fn mcedit(root: &Tag, legacy: &Legacy<'_>) -> Result<Schematic, String> {
     let size = dims(root)?;
     let volume = check_volume(size)? as usize;
     let Some(Tag::ByteArray(blocks)) = root.get("Blocks") else { return Err("no Blocks".into()) };
@@ -409,20 +411,23 @@ fn mcedit(root: &Tag) -> Result<Schematic, String> {
             entities.insert([x as i32, y as i32, z as i32], t.clone());
         }
     }
-    let lookup = *LEGACY.get().ok_or("MCEdit files need the game's block table")?;
-    let mut known: HashMap<u32, BlockState> = HashMap::new();
+    let id_at = |i: usize| {
+        let mut id = u32::from(blocks[i] as u8);
+        if let Some(&a) = add.get(i >> 1) {
+            let a = a as u8;
+            id |= u32::from(if i & 1 == 0 { a & 0x0F } else { a >> 4 }) << 8;
+        }
+        id << 4 | u32::from(data[i] as u8 & 0x0F)
+    };
+    let ids: Vec<u32> = (0..volume).map(id_at).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let found = (legacy.states)(&ids).ok_or("MCEdit files need the game's block table")?;
+    let known: HashMap<u32, BlockState> =
+        ids.into_iter().zip(found).map(|(id, s)| (id, s.unwrap_or_else(BlockState::air))).collect();
     let mut states: Vec<BlockState> = Vec::with_capacity(volume);
     for y in 0..size[1] {
         for z in 0..size[2] {
             for x in 0..size[0] {
-                let i = cell(size, [x, y, z]);
-                let mut id = u32::from(blocks[i] as u8);
-                if let Some(&a) = add.get(i >> 1) {
-                    let a = a as u8;
-                    id |= u32::from(if i & 1 == 0 { a & 0x0F } else { a >> 4 }) << 8;
-                }
-                let legacy = id << 4 | u32::from(data[i] as u8 & 0x0F);
-                let mut s = known.entry(legacy).or_insert_with(|| lookup(legacy).unwrap_or_else(BlockState::air)).clone();
+                let mut s = known.get(&id_at(cell(size, [x, y, z]))).cloned().unwrap_or_else(BlockState::air);
                 let be = entities.get(&[x, y, z]);
                 if s.name == "%%FILTER_ME%%" {
                     s = skull(&s, be);
@@ -445,7 +450,7 @@ fn mcedit(root: &Tag) -> Result<Schematic, String> {
     let indices: Vec<u32> = states.into_iter().map(|s| palette.id(s)).collect();
     let block_entities = entities.into_iter().collect();
     let region = Region::from_indices("Main", size, palette.states, &indices, block_entities);
-    Ok(finish(String::new(), String::new(), FLATTENED_DATA_VERSION, region))
+    Ok(finish(String::new(), String::new(), legacy.version, region))
 }
 
 /// What 1.12 worked out from neighbours when it read a block: the upper half of a door has
@@ -539,6 +544,8 @@ mod tests {
         Some(BlockState::new(name, props))
     }
 
+    const STUB: Legacy<'static> = Legacy { version: 5141, states: &|ids| Some(ids.iter().map(|&id| stub_legacy(id)).collect()) };
+
     fn compound(entries: Vec<(&str, Tag)>) -> Tag {
         Tag::Compound(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
@@ -561,7 +568,7 @@ mod tests {
             ("Palette", compound(palette.clone())),
             ("BlockData", Tag::ByteArray(data.clone())),
         ]);
-        let (s, f) = load(&nbt::write_gzip("Schematic", &v2)).unwrap();
+        let (s, f) = load(&nbt::write_gzip("Schematic", &v2), &STUB).unwrap();
         assert_eq!(f, Format::Sponge(2));
         assert_eq!(s.data_version, 3465);
         let r = &s.regions[0];
@@ -583,7 +590,7 @@ mod tests {
                 ("Blocks", compound(vec![("Palette", compound(palette)), ("Data", Tag::ByteArray(data))])),
             ]),
         )]);
-        let (s3, f3) = load(&nbt::write_gzip("", &v3)).unwrap();
+        let (s3, f3) = load(&nbt::write_gzip("", &v3), &STUB).unwrap();
         assert_eq!(f3, Format::Sponge(3));
         assert_eq!(s3.regions[0].state([0, 0, 1]), r.state([0, 0, 1]));
     }
@@ -600,7 +607,7 @@ mod tests {
             ("palette", Tag::List(vec![state("minecraft:dirt"), state("minecraft:air")])),
             ("blocks", Tag::List(vec![block([0, 0, 0], 0), block([1, 1, 0], 1)])),
         ]);
-        let (s, f) = load(&nbt::write_gzip("", &root)).unwrap();
+        let (s, f) = load(&nbt::write_gzip("", &root), &STUB).unwrap();
         assert_eq!(f, Format::Structure);
         let r = &s.regions[0];
         assert_eq!(r.state([0, 0, 0]).name, "minecraft:dirt");
@@ -611,7 +618,6 @@ mod tests {
 
     #[test]
     fn mcedit_legacy() {
-        install_legacy(stub_legacy);
         // 2 wide, 2 high, 1 long: oak door (lower facing north + upper hinge right),
         // granite and a sunflower's upper half over its lower half.
         let blocks: Vec<i8> = vec![64, -81, 64, -81]; // 175 = double_plant, as i8
@@ -624,9 +630,11 @@ mod tests {
             ("Blocks", Tag::ByteArray(blocks)),
             ("Data", Tag::ByteArray(data)),
         ]);
-        let (s, f) = load(&nbt::write_gzip("Schematic", &root)).unwrap();
+        let (s, f) = load(&nbt::write_gzip("Schematic", &root), &STUB).unwrap();
         assert_eq!(f, Format::McEdit);
-        assert_eq!(s.data_version, FLATTENED_DATA_VERSION);
+        assert_eq!(s.data_version, STUB.version);
+        let info = summary(&nbt::write_gzip("Schematic", &root)).unwrap();
+        assert_eq!((info.format, info.blocks), (Format::McEdit, 4), "a summary needs no block table");
         let r = &s.regions[0];
         let lower = r.state([0, 0, 0]);
         let upper = r.state([0, 1, 0]);
@@ -641,7 +649,6 @@ mod tests {
 
     #[test]
     fn mcedit_chests_and_colors() {
-        install_legacy(stub_legacy);
         assert_eq!(recolor("minecraft:red_bed", "light_blue"), "minecraft:light_blue_bed");
         assert_eq!(recolor("minecraft:light_gray_wall_banner", "black"), "minecraft:black_wall_banner");
         // Two chests facing south (data 3) side by side along x.
@@ -652,7 +659,7 @@ mod tests {
             ("Blocks", Tag::ByteArray(vec![54, 54])),
             ("Data", Tag::ByteArray(vec![3, 3])),
         ]);
-        let (s, _) = load(&nbt::write_gzip("Schematic", &root)).unwrap();
+        let (s, _) = load(&nbt::write_gzip("Schematic", &root), &STUB).unwrap();
         let r = &s.regions[0];
         assert_eq!(r.state([0, 0, 0]).prop("facing"), Some("south"));
         // Facing south, clockwise is west: the chest at x=1 has its partner at x=0 (left).

@@ -5,7 +5,7 @@
 #[macro_use]
 mod i18n;
 mod completion;
-pub mod fix;
+mod fix;
 pub mod hands;
 pub mod memory;
 mod menu;
@@ -14,10 +14,11 @@ mod runtime;
 mod settings;
 mod store;
 mod ui;
-mod world;
+pub mod world;
 
 use mod_api::{
-    ClientHost, ClientTickPostEvent, CommandEvent, Flow, GuiRenderPostEvent, Hooks, InputKeyEvent, KeyAction, KeyRegistration,
+    ClientHost, ClientTickPostEvent, CommandEvent, Flow, GuiRenderPostEvent, Hand, Hooks, InputKeyEvent, InteractionKey,
+    InteractionKeyMappingTriggeredEvent, KeyAction, KeyMappingPreEvent, KeyRegistration,
     MouseButtonPreEvent, MouseScrollingEvent, RegisterClientCommandsEvent, Registrar, RegistrationContext, ScreenCharTypedPreEvent,
     ScreenClosingEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SettingChangedEvent, Text,
@@ -129,9 +130,31 @@ impl Hooks for Mod {
         if event.pressed && !host.playing() {
             return Flow::Continue;
         }
-        let taken = runtime::mouse(&World::new(&*host), event.button, event.pressed, event.modifiers);
+        let taken = {
+            let w = World::new(&*host);
+            runtime::mouse(&w, event.button, event.pressed, event.modifiers) || (event.pressed && hands::button_pressed(&w, event.button))
+        };
         flush(host);
         if taken { Flow::Cancel } else { Flow::Continue }
+    }
+
+    fn key_mapping_pre(&self, host: &mut dyn ClientHost, event: &mut KeyMappingPreEvent<'_>) -> Flow {
+        let taken = event.pressed && event.mapping == "key.pickItem" && hands::pick_wanted(&World::new(&*host));
+        if taken { Flow::Cancel } else { Flow::Continue }
+    }
+
+    fn interaction_key_mapping_triggered(&self, host: &mut dyn ClientHost, event: &mut InteractionKeyMappingTriggeredEvent) -> Flow {
+        let taken = match event.key {
+            InteractionKey::Use => event.hand == Hand::Main && hands::use_key(event.attempt),
+            // A gamepad's or a touch click comes only here.
+            InteractionKey::PickBlock => hands::pick_wanted(&World::new(&*host)),
+            _ => false,
+        };
+        if taken {
+            event.swing_hand = false;
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
